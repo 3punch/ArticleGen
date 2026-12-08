@@ -6,9 +6,9 @@ inside a bounded loop; a decision gate rejects bad input before any agent spends
 token; and every iteration appends one block to an append-only `change_log.md` instead
 of replaying history into the context window.
 
-Built for **free-tier efficiency**: the package has zero runtime dependencies, every
-context packet is measured against a hard token cap before use, and prior state is
-compressed rather than retained.
+Built for **free-tier efficiency**: the package has zero runtime dependencies, token
+counts are recorded for reporting only, and prior state is compressed rather than
+retained.
 
 ---
 
@@ -24,7 +24,7 @@ compressed rather than retained.
                      │  task breakdown · ordering  │
                      │  change_log.md · stop rules │
                      └──────────────┬──────────────┘
-              bounded context packet│(measured, evicted by priority)
+              bounded context packet│(measured, never truncated for size)
         ┌───────────┬───────────┬───┴───────┬────────────┬─────────────┐
         ▼           ▼           ▼           ▼            ▼             │
    1 Writer     2 Tester    3 Reviewer  4 Architect  5 Synthesizer     │
@@ -202,11 +202,12 @@ articlegen ui --no-cors       # when served behind a reverse proxy that rewrites
 | **📄 Draft** | Rendered Markdown of the master draft, the raw source, word/score/iteration metrics, **⬇️ Download Article (.md)** and a JSON run bundle. |
 | **📜 Change Log** | `change_log.md` as written by the pipeline, plus the parsed JSONL mirror as a sortable table. |
 
-Run settings (max iterations, target score, context hard cap, provider, workspace,
+Run settings (max iterations, target score, provider, workspace,
 change-log path) live in the sidebar. The Dahl section accepts the API key in a
 masked password field plus a model ID; the key remains in session state only and is
 never copied to the brief, config file, or run log. The Run button stays disabled until
-the selected provider has a key.
+the selected provider has a key; the gateway has no key field because the gateway owns
+the provider credentials.
 
 ### How the live updates work
 
@@ -259,14 +260,16 @@ article-specific content; run `articlegen verify brief.json` before generation.
 This is the part that keeps a long loop from degrading. It is enforced in code, not by
 convention, and tuned for minimum spend:
 
-| Control | Default | Where |
+Token counting is kept for reporting and observability only
+(`articlegen.tokens.count_tokens`). No token ceiling truncates, evicts, or blocks
+anything: context packets are never cut for size, and a run is never stopped because
+it spent too many tokens.
+
+| Bounded list | Default | Where |
 | ------- | ------- | ----- |
-| Context hard cap per agent call | 4800 tokens | `TokenBudget.context_hard_cap` |
-| Soft warning threshold | 3800 tokens | `TokenBudget.context_soft_warn` |
-| Per-agent input/output ceilings | 1800–2400 / 4096–8192 | `TokenBudget.agents` |
-| Whole-run token ceiling | 80000 tokens | `TokenBudget.run_token_ceiling` |
 | Open findings retained | 40 max | `MemoryStore.absorb_findings` |
-| Rolling history retained | 8 entries / 450 tokens | `RollingMemory` |
+| Rolling history retained | 8 entries | `RollingMemory` |
+| Findings block lines sent to agents | 12 | `memory.findings_block` |
 
 ### Token-saving mechanisms
 
@@ -288,18 +291,6 @@ Three levers keep the run's spend at the floor without touching quality:
 The savings depend on the brief and provider: skipped calls and smaller delta packets
 reduce spend, while all new writing still comes from the configured LLM.
 
-**Priority eviction.** A context packet is assembled from prioritised blocks; when the
-cap would be breached, low-priority blocks are dropped and the eviction is written to
-the change log:
-
-```
-1 system_rules_digest  (required - truncated, never dropped)
-2 task_brief           (required)
-3 master_draft         (required for Writer/Synthesizer)
-4 open_findings        (evictable)
-5 rolling_history      (evictable)
-```
-
 **No history replay.** Agents never see prior transcripts. Each iteration contributes
 one compressed line to a rolling digest, and the full detail lives in `change_log.md`.
 Memory cost is therefore O(budget), not O(iterations).
@@ -314,7 +305,7 @@ because it is re-sent on every one of the five agent calls, every iteration.
 
 `change_log.md` is append-only and locked during writes (`fcntl`), with a JSONL mirror
 for tooling. Each iteration records the gate result, per-agent status and engine, score
-movement, findings applied/deferred, token spend, and any context eviction. The values
+movement, findings applied/deferred, token spend. The values
 below are an illustrative model-backed log shape:
 
 ```markdown
@@ -324,7 +315,7 @@ below are an illustrative model-backed log shape:
 - agents: writer=ok/0f/dahl:zai-org/GLM-5.3-Flash · tester=ok/0f/dahl:zai-org/GLM-5.3-Flash · …
 - score: 0.7241 → **0.9169** (Δ+0.1928)
 - findings: 6 raised · 1 applied · 5 deferred
-- context: cap=6000 evicted=none
+- context: evicted=none
 - tokens: 15341 this iteration
 ```
 
@@ -336,8 +327,7 @@ The loop stops on the first of these, and always records why:
 
 1. `score >= score_target` (default **0.85**)
 2. Improvement below `min_delta` for `stall_window` consecutive iterations
-3. Token ceiling reached
-4. `max_iterations` reached
+3. `max_iterations` reached
 
 A run finishing below target is reported as `NEEDS_HUMAN`, not `PASS`, and the CLI
 exits non-zero. Failures are loud.
@@ -355,8 +345,8 @@ articlegen/
 ├── gate.py            # Stage 1: input verification / decision gate
 ├── orchestrator.py    # Stage 2: master controller and loop
 ├── agents/            # Stage 3: the five specialised sub-agents
-├── tokens.py          # Stage 4: token accounting and hard caps
-├── memory.py          # Stage 4: context packets, eviction, rolling summary
+├── tokens.py          # Stage 4: token accounting (reporting only)
+├── memory.py          # Stage 4: context packets, rolling summary
 ├── changelog.py       # Stage 2: append-only change log
 ├── scoring.py         # convergence decision
 ├── llm.py             # provider abstraction + JSON parsing
@@ -437,7 +427,8 @@ The deterministic checkers remain available to unit tests, but they are not a wr
 engine and the Writer contains no static sentence-template pool.
 
 In the dashboard sidebar, choose `dahl`, enter the API key in the password field, and
-set the model ID (default: `zai-org/GLM-5.3-Flash`). The key is held only in the
+set the model ID (default: `zai-org/GLM-5.3-Flash`), or choose `gateway` for the
+Respan Gateway (no key field). The key is held only in the
 Streamlit session and is not written to the brief, config, or run logs. For CLI runs,
 set `DAHL_API_KEY` and optionally `DAHL_MODEL` in the environment. Provider calls have
 a 300-second socket timeout by default; set `ARTICLEGEN_LLM_TIMEOUT_SECONDS` (or pass

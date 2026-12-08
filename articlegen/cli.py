@@ -600,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     abstract.add_argument("article", help="path to a Markdown or plain-text manuscript")
     abstract.add_argument("--provider", default="auto",
-                          choices=["auto", "anthropic", "openai", "dahl"])
+                          choices=["auto", "anthropic", "openai", "dahl", "gateway"])
     abstract.add_argument("--model", default=None, help="writer model id")
     abstract.add_argument("--article-type", default=None,
                           help="genre hint, e.g. empirical, review, educational")

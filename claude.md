@@ -22,10 +22,10 @@ free tier and must never silently degrade as iterations accumulate.
 | R2 | Only the Synthesizer may produce a new master draft version. Writer/Tester/Reviewer/Architect are advisory. | `articlegen/agents/synthesizer.py` |
 | R3 | Every finding must carry severity, section, claim and a concrete action. "Improve quality" is not a finding. | `articlegen/models.py::Finding` |
 | R4 | Full agent transcripts are never re-passed. Prior state enters context only as a compressed rolling summary. | `articlegen/memory.py::RollingMemory` |
-| R5 | The assembled context for any agent call must not exceed `context_hard_cap`. Overflow is evicted by priority and the eviction is logged. | `articlegen/memory.py::assemble` |
+| R5 | No token ceiling is enforced: the assembled context for any agent call is never truncated or evicted for size. | `articlegen/memory.py::assemble` |
 | R6 | Every iteration appends exactly one block to `change_log.md`. Blocks are never rewritten or deleted. | `articlegen/changelog.py` |
 | R7 | Agents must return machine-parseable JSON. Unparseable output is recorded as `DEGRADED`, never guessed at. | `articlegen/llm.py::parse_response` |
-| R8 | The loop terminates on: quality target met, no improvement across the stall window, token ceiling reached, or max iterations. Every stop is logged with a reason. | `articlegen/orchestrator.py` |
+| R8 | The loop terminates on: quality target met, no improvement across the stall window, or max iterations. Every stop is logged with a reason. | `articlegen/orchestrator.py` |
 | R9 | No invented citations, statistics, quotes or code output. Unverifiable claims are flagged for removal, not "fixed" by fabrication. | `articlegen/agents/tester.py` |
 | R10 | Determinism: with the same brief and the same engine, a run must produce the same scores. No unseeded randomness in the loop. | `articlegen/**` |
 
@@ -59,13 +59,10 @@ earlier agents' output being settled.
 
 ## 5. Token & memory policy
 
-* `context_hard_cap` (default **6000** tokens) is the ceiling for one assembled
-  context packet. `context_soft_warn` (default **4800**) logs a warning.
-* Block priority for eviction (1 = keep last): `system_rules_digest` → `task_brief`
-  → `master_draft` → `open_findings` → `rolling_history`.
-* `open_findings` is capped at 40 entries; `rolling_history` at 8 entries / 450 tokens.
-  Older material is folded, not retained.
-* `run_token_ceiling` (default **60000**) aborts a run early rather than burning quota.
+* No token ceiling is enforced: context packets are never truncated or evicted for
+  size. Token counts are recorded for reporting only.
+* `open_findings` is capped at 40 entries; `rolling_history` at 8 entries; the
+  findings block sent to agents keeps 12 lines.
 * What leaves the context goes to `change_log.md`. That file is the memory, not the
   conversation.
 
@@ -74,7 +71,7 @@ earlier agents' output being settled.
 * Stop when `score >= score_target` (default **0.85**).
 * Stop when the score improves by less than `min_delta` (default **0.01**) across
   `stall_window` (default **2**) consecutive iterations.
-* Stop at `max_iterations` (default **4**) or when the token ceiling is hit.
+* Stop at `max_iterations` (default **4**).
 * A run whose final score is below `score_target` is marked `NEEDS_HUMAN`, not `PASS`.
 
 ## 7. Escalation
@@ -100,5 +97,5 @@ ARTICLEGEN RULES (binding, highest precedence)
 5. Stay inside your role. Do not edit another agent's remit.
 6. Only the Synthesizer emits a new draft. Everyone else advises.
 7. Prefer fewer, higher-value findings over exhaustive nitpicking.
-8. Keep output within your stated token budget. Brevity is a requirement.
+8. Keep output brief. Brevity is a requirement.
 ```

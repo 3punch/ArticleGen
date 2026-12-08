@@ -32,6 +32,8 @@ projectforge-agents = ["litellm>=1.74,<2", "langgraph>=1.0,<2"]
 projectforge-sandbox = ["docker>=7.1,<8"]
 # The ArticleGen dashboard remains opt-in and independent of ProjectForge.
 ui = ["streamlit>=1.49", "pandas>=2.0"]
+# The Respan Gateway routes calls in-process (see README "Engine modes").
+gateway = ["respan-gateway==0.3.0"]
 
 [project.scripts]
 articlegen = "articlegen.cli:main"

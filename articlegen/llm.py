@@ -28,6 +28,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_LLM_TIMEOUT_SECONDS = 300
 LLM_TIMEOUT_ENV = "ARTICLEGEN_LLM_TIMEOUT_SECONDS"
+GATEWAY_MODEL_ENV = "ARTICLEGEN_GATEWAY_MODEL"
+GATEWAY_DEFAULT_MODEL = "gpt-4o-mini"
+GATEWAY_CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
 
 class ProviderError(RuntimeError):
@@ -200,6 +203,21 @@ def message_text(message: Dict[str, Any]) -> str:
     return content or reasoning
 
 
+def _chat_completion_response(data: Dict[str, Any], engine_name: str, model: str) -> LLMResponse:
+    """Parse an OpenAI-compatible chat-completions payload for a response."""
+    choices = data.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    usage = data.get("usage") or {}
+    return LLMResponse(
+        text=message_text(message),
+        tokens_in=int(usage.get("prompt_tokens", 0) or 0),
+        tokens_out=int(usage.get("completion_tokens", 0) or 0),
+        engine=f"{engine_name}:{model}",
+        finish_reason=str(choice.get("finish_reason") or ""),
+    )
+
+
 def _parameter_rejected(exc: ProviderError) -> bool:
     text = str(exc).lower()
     if "http 400" not in text and "http 422" not in text:
@@ -256,17 +274,7 @@ class OpenAIClient(_HTTPClient):
         return self._response_from(data)
 
     def _response_from(self, data: Dict[str, Any]) -> LLMResponse:
-        choices = data.get("choices") or []
-        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
-        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-        usage = data.get("usage") or {}
-        return LLMResponse(
-            text=message_text(message),
-            tokens_in=int(usage.get("prompt_tokens", 0) or 0),
-            tokens_out=int(usage.get("completion_tokens", 0) or 0),
-            engine=f"{self.engine_name}:{self.model}",
-            finish_reason=str(choice.get("finish_reason") or ""),
-        )
+        return _chat_completion_response(data, self.engine_name, self.model)
 
 
 class DahlClient(OpenAIClient):
@@ -341,6 +349,25 @@ def resolve_client(provider: str = "auto", model: Optional[str] = None,
     explicit_dahl_model = (dahl_model or "").strip() or None
     explicit_dahl_base = (dahl_base_url or "").strip() or None
 
+    # The gateway is explicit only: it is not part of ``auto`` key detection.
+    if provider == "gateway":
+        model = explicit_model
+        if not model:
+            model = (os.environ.get(GATEWAY_MODEL_ENV, "") or "").strip() or GATEWAY_DEFAULT_MODEL
+        try:
+            gateway = _load_gateway()
+        except ProviderError:
+            # respan-gateway missing, no gateway.toml, or no provider keys.
+            return OfflineClient()
+        try:
+            has_providers = bool(gateway.providers())
+        except Exception:
+            has_providers = False
+        if not has_providers:
+            # A configuration exists but declares no provider.
+            return OfflineClient()
+        return GatewayClient(gateway, model, timeout=_resolve_timeout(timeout))
+
     # A provider-specific key in the UI wins over generic environment auto-detect.
     if provider == "dahl" or (provider == "auto" and explicit_dahl_key):
         key = explicit_dahl_key or (explicit_key if provider == "dahl" else None) \
@@ -403,6 +430,80 @@ def resolve_client(provider: str = "auto", model: Optional[str] = None,
     # ``offline`` is supported only as an internal testing sentinel. It has no
     # drafting implementation, and the orchestrator refuses to start a run with it.
     return OfflineClient()
+
+
+# -- Respan Gateway (in-process, optional) ---------------------------------
+
+
+def _load_gateway() -> Any:
+    """Build a ``respan_gateway.Gateway`` from ``RESPAN_CONFIG``, ``./gateway.toml``,
+    or the environment (vendor keys such as ``OPENAI_API_KEY``)."""
+    try:
+        import respan_gateway
+    except ImportError as exc:
+        raise ProviderError(
+            "respan-gateway is not installed; install it with: pip install -e '.[gateway]'"
+        ) from exc
+    config_path = (os.environ.get("RESPAN_CONFIG", "") or "").strip()
+    try:
+        if config_path:
+            return respan_gateway.Gateway.from_file(config_path)
+        # ``Gateway()`` reads ./gateway.toml when present, else the environment.
+        return respan_gateway.Gateway()
+    except Exception as exc:
+        raise ProviderError(f"could not load the Respan Gateway: {exc}") from exc
+
+
+class GatewayClient(LLMClient):
+    """A chat client whose every call goes through the Respan Gateway in-process."""
+
+    engine_name = "gateway"
+
+    def __init__(self, gateway: Any, model: str,
+                 timeout: int = DEFAULT_LLM_TIMEOUT_SECONDS) -> None:
+        self.gateway = gateway
+        self.model = model
+        self.timeout = timeout
+        try:
+            self.available = bool(gateway.providers())
+        except Exception:
+            self.available = False
+
+    def name(self) -> str:
+        return self.engine_name
+
+    def complete(self, system: str, user: str, *, max_output_tokens: int = 1000) -> LLMResponse:
+        payload = {
+            "model": self.model,
+            "max_tokens": max_output_tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        try:
+            response = self.gateway.request(
+                "POST", GATEWAY_CHAT_COMPLETIONS_PATH, json=payload, timeout=self.timeout,
+            )
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"gateway request failed: {exc}") from exc
+        status_code = getattr(response, "status_code", None) if response is not None else None
+        if status_code is None:
+            raise ProviderError("gateway returned no response")
+        if status_code >= 400:
+            text = getattr(response, "text", "") or ""
+            raise ProviderError(f"gateway HTTP {status_code}: {text[:400]}")
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise ProviderError(
+                f"gateway returned non-JSON: {(getattr(response, 'text', '') or '')[:200]}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ProviderError("gateway returned a non-object JSON response")
+        return _chat_completion_response(data, self.engine_name, self.model)
 
 
 # -- resilient client (retry + model/provider fallback) -------------------

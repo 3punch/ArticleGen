@@ -85,8 +85,9 @@ with st.sidebar:
     iterations = st.slider("Max iterations", 1, 8, 4)
     score_target = st.slider("Target score", 0.50, 0.99, 0.85, 0.01)
     provider = st.selectbox(
-        "Provider", ["dahl", "auto", "anthropic", "openai"],
-        help="Article generation requires a Dahl, Anthropic or OpenAI API key. Offline templating is disabled.",
+        "Provider", ["dahl", "auto", "anthropic", "openai", "gateway"],
+        help="Article generation requires a key for the dahl, anthropic, openai and "
+             "auto providers, or the gateway. Offline templating is disabled.",
     )
     st.session_state.score_target = score_target
 
@@ -163,6 +164,7 @@ with st.sidebar:
         st.error("OpenAI API key is required for this provider (set OPENAI_API_KEY).")
     elif provider == "auto" and not _has_any_key:
         st.error("No LLM key found — enter a Dahl key above or set DAHL_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY, then re-run.")
+    # ``gateway`` has no key field: the gateway owns the provider credentials.
 
     st.divider()
     st.caption(
@@ -434,6 +436,9 @@ with tab_brief:
         _can_run_llm = bool(_effective_openai_key)
     elif provider == "auto":
         _can_run_llm = bool(_effective_dahl_key or _effective_anthropic_key or _effective_openai_key)
+    elif provider == "gateway":
+        # The gateway owns the provider credentials, so no key is required here.
+        _can_run_llm = True
 
     can_run = (validated_brief is not None and validated_gate is not None
                and validated_gate.ok and not form_drifted and _can_run_llm)
